@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<title>Head-Tracked Parallax 3D</title>
+<style>
+  :root { color-scheme: dark; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; background: #000; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #app { position: fixed; inset: 0; }
+  canvas#scene { display: block; width: 100%; height: 100%; }
+
+  /* Webcam preview + tracking dot */
+  #preview {
+    position: fixed; right: 12px; bottom: 12px; width: 180px; height: 135px;
+    border-radius: 8px; overflow: hidden; border: 1px solid #2a2a2a;
+    background: #111; opacity: 0.9; z-index: 10;
+  }
+  #preview video, #preview canvas { position: absolute; inset: 0; width: 100%; height: 100%; transform: scaleX(-1); }
+  #preview .dot { position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px;
+    border-radius: 50%; background: #4ade80; box-shadow: 0 0 8px #4ade80; pointer-events: none; }
+
+  /* HUD */
+  #hud { position: fixed; left: 12px; top: 12px; z-index: 10; font-size: 12px; color: #9ca3af;
+    background: rgba(10,10,12,0.6); border: 1px solid #1f2937; border-radius: 8px; padding: 10px 12px;
+    backdrop-filter: blur(6px); line-height: 1.6; max-width: 280px; }
+  #hud b { color: #e5e7eb; }
+  #hud .row { display: flex; justify-content: space-between; gap: 12px; }
+  #hud .val { color: #4ade80; }
+  #status { color: #fbbf24; }
+  #controls { margin-top: 8px; padding-top: 8px; border-top: 1px solid #1f2937; }
+  #controls label { display: block; margin: 6px 0 2px; color: #9ca3af; }
+  #controls input[type=range] { width: 100%; }
+  #controls .mode { margin-top: 8px; }
+  #controls button { background: #1f2937; color: #e5e7eb; border: 1px solid #374151; border-radius: 6px;
+    padding: 4px 8px; cursor: pointer; font: inherit; font-size: 11px; }
+  #controls button:hover { background: #374151; }
+  .hint { color: #6b7280; font-size: 11px; margin-top: 8px; }
+  kbd { background: #1f2937; border: 1px solid #374151; border-radius: 4px; padding: 0 4px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <canvas id="scene"></canvas>
+
+  <div id="hud">
+    <div><b>Head-Tracked Parallax 3D</b></div>
+    <div id="status">starting…</div>
+    <div class="row"><span>head x</span><span class="val" id="hx">0.00</span></div>
+    <div class="row"><span>head y</span><span class="val" id="hy">0.00</span></div>
+    <div class="row"><span>head z (dist)</span><span class="val" id="hz">0.00</span></div>
+    <div class="row"><span>fps</span><span class="val" id="fps">0</span></div>
+    <div id="controls">
+      <label>parallax strength <span id="vStrength"></span></label>
+      <input id="strength" type="range" min="0.2" max="3" step="0.05" value="0.75" />
+      <label>distance sensitivity <span id="vDist"></span></label>
+      <input id="dist" type="range" min="0" max="2" step="0.05" value="0.1" />
+      <label>smoothing <span id="vSmooth"></span></label>
+      <input id="smooth" type="range" min="0" max="0.95" step="0.05" value="0.6" />
+      <div class="mode">
+        <button id="recenter">Re-center (R)</button>
+        <button id="toggleMode">Use mouse</button>
+        <button id="fullscreen">Fullscreen (F)</button>
+      </div>
+    </div>
+    <div class="hint">Move your head — the scene parallaxes like a window.<br>
+      <kbd>R</kbd> recenter · <kbd>M</kbd> mouse/cam · <kbd>F</kbd> fullscreen · <kbd>H</kbd> hide HUD · <kbd>C</kbd> toggle cam</div>
+  </div>
+
+  <div id="preview" style="display:none">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+    <div class="dot" id="dot" style="display:none"></div>
+  </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ----------------------------------------------------------------------------
+// Head state. headX/headY are eye position in "screen units" (screen half-height
+// = 1, so x range is roughly ±aspect, y range ±1). headZ is distance from the
+// screen plane (in the same units). These drive an off-axis projection so the
+// monitor behaves like a window into the 3D scene.
+// ----------------------------------------------------------------------------
+const head = { x: 0, y: 0, z: 2.2 };          // smoothed, used for rendering
+const target = { x: 0, y: 0, z: 2.2 };        // raw target from tracker
+let calib = { x: 0, y: 0, eyeDist: null };    // re-center offsets + reference eye distance
+let useMouse = false;
+
+const cfg = { strength: 0.75, dist: 0.1, smooth: 0.6 };
+
+// ---- DOM ----
+const statusEl = document.getElementById('status');
+const hxEl = document.getElementById('hx'), hyEl = document.getElementById('hy'), hzEl = document.getElementById('hz');
+const fpsEl = document.getElementById('fps');
+const video = document.getElementById('video');
+const overlay = document.getElementById('overlay');
+const octx = overlay.getContext('2d');
+const dot = document.getElementById('dot');
+const hud = document.getElementById('hud');
+
+function bindSlider(id, key, label) {
+  const el = document.getElementById(id);
+  const out = document.getElementById(label);
+  const sync = () => { cfg[key] = parseFloat(el.value); out.textContent = el.value; };
+  el.addEventListener('input', sync); sync();
+}
+bindSlider('strength', 'strength', 'vStrength');
+bindSlider('dist', 'dist', 'vDist');
+bindSlider('smooth', 'smooth', 'vSmooth');
+
+document.getElementById('recenter').onclick = recenter;
+document.getElementById('toggleMode').onclick = toggleMode;
+document.getElementById('fullscreen').onclick = toggleFullscreen;
+function toggleFullscreen() {
+  const el = document.getElementById('app');
+  if (!document.fullscreenElement) el.requestFullscreen?.();
+  else document.exitFullscreen?.();
+}
+function recenter() { calib.x = rawX; calib.y = rawY; calib.eyeDist = rawEyeDist; }
+function toggleMode() {
+  useMouse = !useMouse;
+  document.getElementById('toggleMode').textContent = useMouse ? 'Use camera' : 'Use mouse';
+  statusEl.textContent = useMouse ? 'mouse mode' : 'camera mode';
+}
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'r' || e.key === 'R') recenter();
+  if (e.key === 'm' || e.key === 'M') toggleMode();
+  if (e.key === 'h' || e.key === 'H') hud.style.display = hud.style.display === 'none' ? '' : 'none';
+  if (e.key === 'f' || e.key === 'F') toggleFullscreen();
+  if (e.key === 'c' || e.key === 'C') {
+    const p = document.getElementById('preview');
+    p.style.display = p.style.display === 'none' ? '' : 'none';
+  }
+});
+
+// Mouse fallback target
+let mouseNX = 0, mouseNY = 0;
+window.addEventListener('mousemove', (e) => {
+  mouseNX = (e.clientX / window.innerWidth) * 2 - 1;
+  mouseNY = (e.clientY / window.innerHeight) * 2 - 1;
+});
+
+// ----------------------------------------------------------------------------
+// THREE.JS scene — a "shadow box": a room extending behind the screen plane,
+// plus objects floating in front of it. Strong depth = strong parallax.
+// ----------------------------------------------------------------------------
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('scene'), antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000); // pure black void
+// Distance fog so the open (back-wall-less) tunnel fades to black at depth.
+scene.fog = new THREE.Fog(0x000000, 5, 15);
+
+const camera = new THREE.PerspectiveCamera(60, 1, 0.05, 100);
+camera.matrixAutoUpdate = false; // we drive matrices manually for off-axis projection
+
+// The virtual screen rectangle lives on the z=0 plane. Scene depth goes to -Z.
+const ROOM_DEPTH = 14;
+
+// --- Grid tunnel (floor / ceiling / left / right, NO back wall) ---
+// Built as line segments so it glows and fades cleanly into the fog. The
+// cross-section matches the screen aperture (half-height 1, half-width = aspect)
+// so the walls appear to begin exactly at the edges of the monitor.
+const gridMat = new THREE.LineBasicMaterial({ color: 0x2f8fd6 });
+let roomLines = null;
+function makeGridGeo(hw, hh, depth) {
+  const cell = 0.45;
+  const nx = Math.max(2, Math.round(2 * hw / cell));
+  const ny = Math.max(2, Math.round(2 * hh / cell));
+  const nz = Math.max(2, Math.round(depth / cell));
+  const xs = i => -hw + (2 * hw) * i / nx;
+  const ys = j => -hh + (2 * hh) * j / ny;
+  const zs = k => -depth * k / nz;            // 0 .. -depth
+  const p = [];
+  const add = (a, b, c, d, e, f) => p.push(a, b, c, d, e, f);
+  for (const y of [-hh, hh]) {                 // floor + ceiling
+    for (let i = 0; i <= nx; i++) add(xs(i), y, 0, xs(i), y, -depth); // depth lines
+    for (let k = 0; k <= nz; k++) add(-hw, y, zs(k), hw, y, zs(k));   // ribs
+  }
+  for (const x of [-hw, hw]) {                 // left + right walls
+    for (let j = 0; j <= ny; j++) add(x, ys(j), 0, x, ys(j), -depth); // depth lines
+    for (let k = 0; k <= nz; k++) add(x, -hh, zs(k), x, hh, zs(k));   // ribs
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
+  return g;
+}
+function buildRoom() {
+  if (roomLines) { scene.remove(roomLines); roomLines.geometry.dispose(); }
+  roomLines = new THREE.LineSegments(makeGridGeo(aspect, 1, ROOM_DEPTH), gridMat);
+  scene.add(roomLines);
+}
+
+// --- Floating crosshair targets. A few sit at z > 0 — in FRONT of the screen
+// plane — so they appear to extend out of the monitor toward you. ---
+function makeTarget(size, color, x, y, z) {
+  const s = size;
+  const grp = new THREE.Group();
+  grp.position.set(x, y, z);
+
+  // Opaque filled disc — occludes whatever is behind it (a real depth cue).
+  const face = new THREE.Mesh(
+    new THREE.CircleGeometry(s, 48),
+    new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide })
+  );
+  grp.add(face);
+
+  // Crosshair (ring + plus) drawn just in front of the disc so it reads.
+  const ringSeg = 48, lp = [];
+  for (let i = 0; i < ringSeg; i++) {                        // ring outline
+    const a0 = (i / ringSeg) * Math.PI * 2, a1 = ((i + 1) / ringSeg) * Math.PI * 2;
+    lp.push(Math.cos(a0)*s, Math.sin(a0)*s, 0,  Math.cos(a1)*s, Math.sin(a1)*s, 0);
+  }
+  lp.push(-s*0.55,0,0, s*0.55,0,0,   0,-s*0.55,0, 0,s*0.55,0); // plus
+  const lg = new THREE.BufferGeometry();
+  lg.setAttribute('position', new THREE.Float32BufferAttribute(lp, 3));
+  const cross = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: 0x000000 }));
+  cross.position.z = 0.002;
+  grp.add(cross);
+
+  // Line perpendicular to the target, shooting straight back (-z) to the tunnel
+  // end, where it fades into the fog. Anchors the target's depth.
+  const bg = new THREE.BufferGeometry();
+  bg.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0, 0,0,-(z + ROOM_DEPTH)], 3));
+  grp.add(new THREE.Line(bg, new THREE.LineBasicMaterial({ color })));
+
+  scene.add(grp);
+  return grp;
+}
+makeTarget(0.09,  0xff4d4d,  0.0,  0.00,  1.6);   // centered, pops out in front of the glass
+makeTarget(0.075, 0xff8a3d,  0.7, -0.35, -1.2);   // behind the glass, off to the side
+makeTarget(0.10,  0xffd23d,  0.1,  0.10, -2.4);
+makeTarget(0.12,  0xffd23d, -0.9,  0.45, -3.8);
+makeTarget(0.14,  0x6fe0ff,  0.8, -0.50, -6.5);
+makeTarget(0.17,  0x6fe0ff,  0.2,  0.55, -9.5);
+
+// ----------------------------------------------------------------------------
+// Off-axis (head-coupled) projection. The screen aperture is a fixed rectangle
+// on z=0; the eye moves in world space. We rebuild an asymmetric frustum each
+// frame so straight lines stay straight and depth maps to true parallax.
+// (Generalized perspective projection, Kooima 2008 — screen axes == world axes.)
+// ----------------------------------------------------------------------------
+let aspect = 1;
+function updateCameraProjection() {
+  const n = camera.near, f = camera.far;
+  // Aperture half-extents in world units (screen half-height = 1 unit).
+  const hw = aspect;     // half width
+  const hh = 1;          // half height
+  const ex = head.x, ey = head.y, ez = Math.max(head.z, 0.2);
+  // Frustum edges projected onto the near plane.
+  const l = (-hw - ex) * n / ez;
+  const r = ( hw - ex) * n / ez;
+  const b = (-hh - ey) * n / ez;
+  const t = ( hh - ey) * n / ez;
+  camera.projectionMatrix.makePerspective(l, r, t, b, n, f);
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+
+  // View matrix: eye at (ex,ey,ez) looking straight down -Z, no rotation
+  // (the frustum skew already encodes the off-axis look).
+  camera.matrixWorld.makeTranslation(ex, ey, ez);
+  camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+}
+
+function onResize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  aspect = w / h;
+  // Aperture half-height stays 1, half-width follows aspect (used in projection).
+  // Rebuild the tunnel so its mouth matches the screen edges at this aspect.
+  buildRoom();
+}
+addEventListener('resize', onResize); onResize();
+
+// ----------------------------------------------------------------------------
+// MediaPipe FaceLandmarker — head tracking from the webcam.
+// ----------------------------------------------------------------------------
+let rawX = 0, rawY = 0, rawEyeDist = 0.12;   // latest raw tracker readings
+let faceLandmarker = null, tracking = false;
+
+async function initFaceTracking() {
+  try {
+    statusEl.textContent = 'loading face model…';
+    const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const { FaceLandmarker, FilesetResolver } = vision;
+    const fileset = await FilesetResolver.forVisionTasks(
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+    );
+    faceLandmarker = await FaceLandmarker.createFromOptions(fileset, {
+      baseOptions: {
+        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+        delegate: 'GPU',
+      },
+      runningMode: 'VIDEO',
+      numFaces: 1,
+    });
+
+    statusEl.textContent = 'requesting camera…';
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 640, height: 480, facingMode: 'user' }, audio: false,
+    });
+    video.srcObject = stream;
+    await video.play();
+    overlay.width = 180; overlay.height = 135;
+    dot.style.display = 'block';
+    tracking = true;
+    statusEl.textContent = 'tracking ✓  (move your head)';
+  } catch (err) {
+    console.warn('Face tracking unavailable:', err);
+    statusEl.textContent = 'no camera → mouse mode';
+    useMouse = true;
+    document.getElementById('toggleMode').textContent = 'Use camera';
+  }
+}
+
+// MediaPipe FaceLandmarker key indices
+const L_EYE = 33, R_EYE = 263, NOSE = 1; // outer eye corners + nose tip
+
+let lastVideoTime = -1;
+function readFace(nowMs) {
+  if (!tracking || video.readyState < 2) return;
+  if (video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+
+  const res = faceLandmarker.detectForVideo(video, nowMs);
+  if (!res.faceLandmarks || !res.faceLandmarks.length) return;
+  const lm = res.faceLandmarks[0];
+  const le = lm[L_EYE], re = lm[R_EYE], nose = lm[NOSE];
+
+  // Eye midpoint in normalized image coords [0,1].
+  const cx = (le.x + re.x) / 2;
+  const cy = (le.y + re.y) / 2;
+  // Inter-eye distance (normalized) → proxy for head distance. Bigger = closer.
+  const eyeDist = Math.hypot(le.x - re.x, le.y - re.y) || 0.12;
+
+  // Image is mirrored for the user; flip x so moving right moves the view right.
+  // Image y grows downward, so head-up (small cy) must map to eye-up (positive).
+  rawX = 0.5 - cx;
+  rawY = 0.5 - cy;
+  rawEyeDist = eyeDist;
+  if (calib.eyeDist == null) calib.eyeDist = eyeDist; // auto-calibrate on first read
+
+  drawOverlay(cx, cy);
+}
+
+function drawOverlay(cx, cy) {
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  // dot positioned over the preview (mirrored via CSS, so mirror x here too)
+  dot.style.left = ((1 - cx) * 100) + '%';
+  dot.style.top = (cy * 100) + '%';
+}
+
+// ----------------------------------------------------------------------------
+// Per-frame head target → world eye position.
+// ----------------------------------------------------------------------------
+function updateHeadTarget() {
+  if (useMouse) {
+    target.x = mouseNX * 1.6 * cfg.strength;
+    target.y = -mouseNY * 1.0 * cfg.strength;
+    target.z = 2.2;
+  } else {
+    // Lateral / vertical: offset from calibrated center, scaled to world units.
+    target.x = (rawX - calib.x) * 4.5 * cfg.strength;
+    target.y = (rawY - calib.y) * 4.5 * cfg.strength;
+    // Distance: eye-spacing ratio vs. calibrated reference. Closer eyes→farther.
+    const ref = calib.eyeDist || rawEyeDist;
+    const ratio = ref / Math.max(rawEyeDist, 1e-4);
+    const baseZ = 2.2;
+    target.z = baseZ * (1 + (ratio - 1) * cfg.dist);
+    target.z = Math.min(Math.max(target.z, 0.6), 6);
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Main loop
+// ----------------------------------------------------------------------------
+let frames = 0, fpsT = performance.now();
+function loop(now) {
+  requestAnimationFrame(loop);
+
+  readFace(now);
+  updateHeadTarget();
+
+  // Exponential smoothing (more = smoother but laggier).
+  const a = 1 - cfg.smooth;
+  head.x += (target.x - head.x) * a;
+  head.y += (target.y - head.y) * a;
+  head.z += (target.z - head.z) * a;
+
+  updateCameraProjection();
+
+  renderer.render(scene, camera);
+
+  // HUD
+  hxEl.textContent = head.x.toFixed(2);
+  hyEl.textContent = head.y.toFixed(2);
+  hzEl.textContent = head.z.toFixed(2);
+  frames++;
+  if (now - fpsT > 500) {
+    fpsEl.textContent = Math.round((frames * 1000) / (now - fpsT));
+    frames = 0; fpsT = now;
+  }
+}
+
+// Go.
+initFaceTracking();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
